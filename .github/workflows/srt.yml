@@ -4,64 +4,105 @@ on:
   workflow_dispatch:
     inputs:
       media_url:
-        description: 'Google Drive share link OR direct audio/video URL'
-        required: true
+        description: 'Google Drive link or direct URL (optional — use if not using repo file)'
+        required: false
+      repo_file:
+        description: 'Path in repo (e.g. media/audio.mp3) — optional'
+        required: false
       model:
-        description: 'Whisper model'
         type: choice
         default: 'base'
         options: [tiny, base, small, medium, large-v3]
       language:
-        description: 'Language code (blank = auto-detect, e.g. hi, en)'
+        description: 'Language code (blank = auto, e.g. hi, en)'
         required: false
         default: ''
+  push:
+    paths:
+      - 'media/**'
+
+permissions:
+  contents: write
 
 jobs:
   transcribe:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install FFmpeg + faster-whisper + gdown
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
-          # ⚠️ PyAV 19 removes `metadata_errors` which faster-whisper still passes.
-          # Pin av<19 to avoid TypeError.
-          pip install "faster-whisper" "av<19" gdown
+          pip install faster-whisper "av<19" gdown
 
-      - name: Download media
+      - name: Resolve media file
+        id: resolve
         env:
+          EVENT: ${{ github.event_name }}
           MEDIA_URL: ${{ github.event.inputs.media_url }}
+          REPO_FILE: ${{ github.event.inputs.repo_file }}
+          MODEL_IN: ${{ github.event.inputs.model }}
+          LANG_IN: ${{ github.event.inputs.language }}
         run: |
-          echo "Downloading from: $MEDIA_URL"
-          if [[ "$MEDIA_URL" == *"drive.google.com"* ]] || [[ "$MEDIA_URL" == *"docs.google.com"* ]]; then
-            echo "[INFO] Google Drive link detected, using gdown..."
-            gdown "$MEDIA_URL" -O input_media
+          set -e
+          MODEL="${MODEL_IN:-base}"
+          LANG="${LANG_IN:-}"
+          echo "model=$MODEL" >> "$GITHUB_OUTPUT"
+          echo "lang=$LANG" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT" = "push" ]; then
+            F=$(find media -type f -iregex '.*\.\(mp3\|wav\|m4a\|mp4\|webm\|ogg\|flac\|mkv\|aac\)' | head -n1)
+            [ -z "$F" ] && { echo "No media file in media/"; exit 1; }
+            cp "$F" input_media
+            echo "srcname=$(basename "$F")" >> "$GITHUB_OUTPUT"
+            echo "Using: $F"
+          elif [ -n "$REPO_FILE" ]; then
+            cp "$REPO_FILE" input_media
+            echo "srcname=$(basename "$REPO_FILE")" >> "$GITHUB_OUTPUT"
+            echo "Using repo file: $REPO_FILE"
+          elif [ -n "$MEDIA_URL" ]; then
+            if [[ "$MEDIA_URL" == *"drive.google.com"* ]] || [[ "$MEDIA_URL" == *"docs.google.com"* ]]; then
+              gdown "$MEDIA_URL" -O input_media
+            else
+              curl -L --fail -o input_media "$MEDIA_URL"
+            fi
+            echo "srcname=output" >> "$GITHUB_OUTPUT"
           else
-            echo "[INFO] Direct URL detected, using curl..."
-            curl -L --fail -o input_media "$MEDIA_URL"
+            echo "Provide media_url or repo_file, or push a file to media/"
+            exit 1
           fi
-          echo "--- Downloaded file ---"
           ls -lh input_media
-          file input_media
 
       - name: Transcribe to SRT
         env:
-          MODEL: ${{ github.event.inputs.model }}
-          LANG_CODE: ${{ github.event.inputs.language }}
+          MODEL: ${{ steps.resolve.outputs.model }}
+          LANG_CODE: ${{ steps.resolve.outputs.lang }}
         run: |
           chmod +x srt-gen.sh
           ./srt-gen.sh input_media "$MODEL" output.srt "$LANG_CODE"
-
-      - name: Show SRT preview
-        run: |
-          echo "--- First 30 lines of output.srt ---"
-          head -n 30 output.srt || true
 
       - name: Upload SRT artifact
         uses: actions/upload-artifact@v4
         with:
           name: subtitles
           path: output.srt
-          retention-days: 7
+
+      - name: Commit SRT back to repo
+        if: github.event_name == 'push'
+        env:
+          SRC: ${{ steps.resolve.outputs.srcname }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          mkdir -p subtitles
+          OUT="subtitles/${SRC%.*}.srt"
+          cp output.srt "$OUT"
+          git add "$OUT"
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "Add subtitles for $SRC [skip ci]"
+            git push
+          fi
