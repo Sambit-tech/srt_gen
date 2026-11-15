@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       media_url:
-        description: 'Direct audio/video URL'
+        description: 'Google Drive share link OR direct audio/video URL'
         required: true
       model:
         description: 'Whisper model'
@@ -12,7 +12,7 @@ on:
         default: 'base'
         options: [tiny, base, small, medium, large-v3]
       language:
-        description: 'Language code (blank = auto)'
+        description: 'Language code (blank = auto-detect, e.g. hi, en)'
         required: false
         default: ''
 
@@ -20,26 +20,46 @@ jobs:
   transcribe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
-      - name: Install faster-whisper
-        run: pip install faster-whisper
+      - name: Install FFmpeg + faster-whisper + gdown
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install faster-whisper gdown
 
       - name: Download media
+        env:
+          MEDIA_URL: ${{ github.event.inputs.media_url }}
         run: |
-          curl -L --fail -o input_media "${{ github.event.inputs.media_url }}"
+          echo "Downloading from: $MEDIA_URL"
+          if [[ "$MEDIA_URL" == *"drive.google.com"* ]] || [[ "$MEDIA_URL" == *"docs.google.com"* ]]; then
+            echo "[INFO] Google Drive link detected, using gdown..."
+            gdown "$MEDIA_URL" -O input_media
+          else
+            echo "[INFO] Direct URL detected, using curl..."
+            curl -L --fail -o input_media "$MEDIA_URL"
+          fi
+          echo "--- Downloaded file ---"
           ls -lh input_media
+          file input_media
 
-      - name: Run transcription
+      - name: Transcribe to SRT
+        env:
+          MODEL: ${{ github.event.inputs.model }}
+          LANG_CODE: ${{ github.event.inputs.language }}
         run: |
           chmod +x srt-gen.sh
-          ./srt-gen.sh input_media "${{ github.event.inputs.model }}" output.srt "${{ github.event.inputs.language }}"
+          ./srt-gen.sh input_media "$MODEL" output.srt "$LANG_CODE"
 
-      - name: Upload SRT
+      - name: Show SRT preview
+        run: |
+          echo "--- First 30 lines of output.srt ---"
+          head -n 30 output.srt || true
+
+      - name: Upload SRT artifact
         uses: actions/upload-artifact@v4
         with:
           name: subtitles
           path: output.srt
+          retention-days: 7
