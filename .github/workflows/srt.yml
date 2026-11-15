@@ -1,0 +1,45 @@
+name: Audio to SRT
+
+on:
+  workflow_dispatch:
+    inputs:
+      media_url:
+        description: 'Direct audio/video URL'
+        required: true
+      model:
+        description: 'Whisper model'
+        type: choice
+        default: 'base'
+        options: [tiny, base, small, medium, large-v3]
+      language:
+        description: 'Language code (blank = auto)'
+        required: false
+        default: ''
+
+jobs:
+  transcribe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install faster-whisper
+        run: pip install faster-whisper
+
+      - name: Download media
+        run: |
+          curl -L --fail -o input_media "${{ github.event.inputs.media_url }}"
+          ls -lh input_media
+
+      - name: Run transcription
+        run: |
+          chmod +x srt-gen.sh
+          ./srt-gen.sh input_media "${{ github.event.inputs.model }}" output.srt "${{ github.event.inputs.language }}"
+
+      - name: Upload SRT
+        uses: actions/upload-artifact@v4
+        with:
+          name: subtitles
+          path: output.srt
